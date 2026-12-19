@@ -1,13 +1,14 @@
 # DeepSeek V4 Flash Vision on Ascend A3
 
-在四台 Atlas A3（共 64 个逻辑 NPU）上，用 Megatron Actor 和 vLLM Rollout 对完整 BF16 模型（43 层、256 个 routed experts）做 GRPO 训练。[run_A3.sh](run_A3.sh) 默认运行 CountBenchQA 3 步。两套训练配置共用 Actor TP1 / PP4 / DP16 / EP16 / CP1，采用原生 Attention 和 THD 输入。
+在四台 Atlas A3（共 64 个逻辑 NPU）上，用 Megatron Actor 和 vLLM Rollout 对完整 BF16 模型（43 层、256 个 routed experts）做 GRPO 训练。[run_A3.sh](run_A3.sh) 默认运行 CountBenchQA 3 步。各配置共用 Actor TP1 / PP4 / DP16 / EP16 / CP1，采用原生 Attention 和 THD 输入。
 
 | 配置 | Rollout | 显存利用率参数 | 训练步数 |
 | --- | --- | --- | --- |
 | 脚本默认值 | TP8 / DP8 / EP64 | 0.75 | CountBenchQA 3 步 |
+| [Geometry3K V2](#geometry3k-v2) | TP4 / DP16 / EP64 | 0.60 | 从初始权重运行 6 步 |
 | [两阶段示例](#tp4-dp16) | TP4 / DP16 / EP64 | 0.60 | CountBenchQA 50 步，Geometry3K 从初始权重另跑 300 步 |
 
-默认使用 Model Runner V1。要复现 [V2 四机配置](#model-runner-v2)，在头节点执行下列命令后运行 [TP4 DP16](#tp4-dp16) 的 Geometry3K 示例。脚本会将开关同步给 Ray Worker。切回 V1 时设置 `VLLM_USE_V2_MODEL_RUNNER=0` 并重新启动训练进程。
+`run_A3.sh` 默认使用 Model Runner V1。[Geometry3K V2](#geometry3k-v2) 入口已启用 V2。若使用下方 [TP4 DP16](#tp4-dp16) 两阶段示例，可在头节点执行下列命令切换到 V2。脚本会将开关同步给 Ray Worker。切回 V1 时设置 `VLLM_USE_V2_MODEL_RUNNER=0` 并重新启动训练进程。
 
 ```bash
 export VLLM_USE_V2_MODEL_RUNNER=1 ROLLOUT_MAX_NUM_SEQS=32
@@ -112,7 +113,7 @@ ray start --address="$HEAD_IP:6379" --node-ip-address="$NODE_IP" \
   --num-gpus=0 --resources='{"NPU":16}'
 ```
 
-以下两种启动方式任选一种，在头节点执行。若数据文件名与示例不同，在命令末尾追加 `data.train_files=/实际路径/训练文件.parquet` 和 `data.val_files=/实际路径/评估文件.parquet`，替换已有的同名参数。每次使用新的日志目录，确保所有节点可写。头节点的训练输出保存在 `$DSV4_PERF_DIR/trainer.log`。
+以下启动方式任选一种，在头节点执行。若数据文件名与示例不同，在命令末尾追加 `data.train_files=/实际路径/训练文件.parquet` 和 `data.val_files=/实际路径/评估文件.parquet`，替换已有的同名参数。每次使用新的日志目录，确保所有节点可写。头节点的训练输出保存在 `$DSV4_PERF_DIR/trainer.log`。
 
 ### 默认三步
 
@@ -120,6 +121,23 @@ ray start --address="$HEAD_IP:6379" --node-ip-address="$NODE_IP" \
 DATA_DIR=/datasets/countbenchqa DSV4_PERF_DIR=/logs/dsv4/smoke \
   bash "$RECIPE/run_A3.sh"
 ```
+
+### Geometry3K V2
+
+[run_geometry3k_A3.sh](run_geometry3k_A3.sh) 复用 `run_A3.sh`，直接从初始权重启动 Geometry3K。准备好上述环境和 Ray 集群后，在头节点执行。建议使用不含空格和中文的绝对路径，避免 Hydra 解析路径失败。导出启动 Ray 时的 `HEAD_IP` 可让 TransferQueue 的两个存储单元都使用头节点。未指定时沿用默认调度。
+
+```bash
+export HEAD_IP
+export DATA_DIR=/datasets/geometry3k
+bash "$RECIPE/run_geometry3k_A3.sh" --cfg job --resolve
+bash "$RECIPE/run_geometry3k_A3.sh"
+```
+
+第一条脚本命令仅预览配置。第二条运行 6 步，默认不保存检查点。可在命令末尾追加 `trainer.total_training_steps=20`。推理使用 V2 解码图，每 DP 并发 32，捕获档位为 2、4、8、16、32。训练启用 R3、融合 mHC 和动态分批，旧策略重算继承 Actor 的 2048 token 预算。同步采样关闭失败题组自动替换。
+
+先确认每步都有 64 × 8 条有效回答、权重更新和低于 0.01 的全局概率 MAE。计时排除首步，用第 2–6 步的回答 token 总量除以这五步累计耗时，得到整步有效输出吞吐。
+
+本入口沿用当前 manifest 的补丁。首次 MoE 重排、PP 广播、IPC 专家筛选、独立 DP 随机流和滑窗 RoPE 修复需要对应的依赖代码，仅切换启动参数无法启用这些改动。四机端到端性能需在实际部署上复测。
 
 ### TP4 DP16
 
